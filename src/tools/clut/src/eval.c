@@ -94,26 +94,60 @@ process_clut(
     float                 *out,  // rec2020 rgb
     float                  T)    // colour temperature between 2856(A) and 6504(D65)
 {
-  // convert colour temperature T to
-  // temperature normalised between 0 and 1 to blend between two illuminants in profile
-  // T between 2856 and 6504
-  // TODO: also try the dng spec inverse linear interpolation
-  // double temp = (1.0/T - 1.0/2856.0)/(1.0/6504.0-1.0/2856.0);
-  double temp = 1.0f - CLAMP(tanf(asinhf(46.3407f+T))+(-0.0287128f*cosf(0.000798585f*(714.855f-T)))+0.942275f, 0.0f, 1.0f);
+  // number of bands in the lut: 3 is the legacy two-anchor layout (A..D65),
+  // more than 3 is the mired-uniform multi-anchor layout (2000..15000K).
+  // this mirrors the logic in src/pipe/modules/colour/clut.glsl
+  const int nbands = clut_header->wd / clut_header->ht;
+  double temp;
+  int n;
+  if(nbands == 3)
+  { // legacy two-anchor mapping
+    temp = 1.0f - CLAMP(tanf(asinhf(46.3407f+T))+(-0.0287128f*cosf(0.000798585f*(714.855f-T)))+0.942275f, 0.0f, 1.0f);
+    n = 2;
+  }
+  else
+  { // mired-uniform anchors, same grid as colour/main.c
+    const double m_lo = 1e6/15000.0, m_hi = 1e6/2000.0;
+    const double m = 1e6/CLAMP((double)T, 2000.0, 15000.0);
+    temp = CLAMP((m-m_lo)/(m_hi-m_lo), 0.0, 1.0);
+    n = (nbands*2)/3;
+  }
+
   double b = rgb[0]+rgb[1]+rgb[2];
   double tc[] = {rgb[0]/b, rgb[2]/b};
   tri2quad(tc, tc+1);
-  tc[0] /= 3.0;
-  double rbrb[4], L2[2];
-  texture(tc, clut, clut_header->wd, clut_header->ht, rbrb);
-  tc[0] += 1.0/3.0;
-  texture(tc, clut, clut_header->wd, clut_header->ht, L2);
-  tc[0] += 1.0/3.0;
-  texture(tc, clut, clut_header->wd, clut_header->ht, rbrb+2);
-  double L = mix(L2[0], L2[1], temp);
+
+  // blend position across the n anchors
+  const double bp = temp * (n-1);
+  int k0 = (int)bp;
+  if(k0 < 0)   k0 = 0;
+  if(k0 > n-1) k0 = n-1;
+  const int k1 = k0+1 < n ? k0+1 : n-1;
+  const double frac = bp - k0;
+
+  double c0[2], c1[2], l0[2], l1[2];
+  if(nbands == 3)
+  { // legacy: band0 = anchor0 rg, band1 = (L0,L1), band2 = anchor1 rg
+    texture((double[]){tc[0]/3.0, tc[1]}, clut, clut_header->wd, clut_header->ht, c0);
+    texture((double[]){tc[0]/3.0+2.0/3.0, tc[1]}, clut, clut_header->wd, clut_header->ht, c1);
+    texture((double[]){tc[0]/3.0+1.0/3.0, tc[1]}, clut, clut_header->wd, clut_header->ht, l0);
+    l1[0] = l0[1];
+  }
+  else
+  { // multi-anchor: band a = anchor a rg; band n+idx/2 = packed (L_idx,L_{idx+1})
+    texture((double[]){tc[0]/(double)nbands + k0/(double)nbands, tc[1]}, clut, clut_header->wd, clut_header->ht, c0);
+    texture((double[]){tc[0]/(double)nbands + k1/(double)nbands, tc[1]}, clut, clut_header->wd, clut_header->ht, c1);
+    texture((double[]){tc[0]/(double)nbands + (n+k0/2)/(double)nbands, tc[1]}, clut, clut_header->wd, clut_header->ht, l0);
+    texture((double[]){tc[0]/(double)nbands + (n+k1/2)/(double)nbands, tc[1]}, clut, clut_header->wd, clut_header->ht, l1);
+    // pick the right component of the packed luminance pair
+    l0[0] = (k0 % 2 == 0) ? l0[0] : l0[1];
+    l1[0] = (k1 % 2 == 0) ? l1[0] : l1[1];
+  }
+
+  double L = mix(l0[0], l1[0], frac);
   double rb[2] = {
-    mix(rbrb[0], rbrb[2], temp),
-    mix(rbrb[1], rbrb[3], temp)};
+    mix(c0[0], c1[0], frac),
+    mix(c0[1], c1[1], frac)};
   out[0] =  rb[0]            * L * b;
   out[1] = (1.0-rb[0]-rb[1]) * L * b;
   out[2] =  rb[1]            * L * b;
