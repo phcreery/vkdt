@@ -4,3 +4,8 @@ squish0:slider:-10:10
 squish1:slider:-2:2
 ca red:slider:0.999:1.001
 ca blue:slider:0.999:1.001
+model:combo:double sphere:ptlens
+abc:slider:-0.5:0.5
+shift:slider:-2000:2000
+tca red:slider:-0.5:0.5
+tca blue:slider:-0.5:0.5

@@ -1,0 +1,283 @@
+#version 460
+#extension GL_GOOGLE_include_directive    : enable
+#extension GL_EXT_nonuniform_qualifier    : enable
+
+#include "shared.glsl"
+
+layout(local_size_x = DT_LOCAL_SIZE_X, local_size_y = DT_LOCAL_SIZE_Y, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 1) uniform params_t
+{
+  vec4 R0;     // columns of the pitch/roll rotation
+  vec4 R1;
+  vec4 R2;
+  vec4 abc;    // radial a,b,c
+  vec4 shift;  // lens centre shift, full-resolution pixels
+  vec4 misc;   // hfov src [deg], hfov dst [deg], feather [px], yaw [deg]
+  ivec4 proj;  // source projection, destination projection
+  vec4 dims;   // full source width, full source height
+  vec4 tca_r;  // red tca polynomial a,b,c,d
+  vec4 tca_b;  // blue tca polynomial a,b,c,d
+} params;
+
+layout(set = 1, binding = 0) uniform sampler2D img_in;
+layout(set = 1, binding = 1) uniform writeonly image2D img_out;
+
+#define PANO_RECTILINEAR         0
+#define PANO_CYLINDRICAL         1
+#define PANO_FISHEYE_CIRCULAR    2
+#define PANO_FISHEYE_FULLFRAME   3
+#define PANO_EQUIRECTANGULAR     4
+#define PANO_STEREOGRAPHIC       5
+#define PANO_MERCATOR            6
+#define PANO_TRANSVERSE_MERCATOR 7
+#define PANO_SINUSOIDAL          8
+
+float
+atan2_safe(float y, float x)
+{
+  if(x == 0.0 && y == 0.0) return 0.0;
+  return atan(y, x);
+}
+
+// destination projection, pixel coordinates -> equirect in units of d.
+// follows hugin's erect_* functions in nona/SpaceTransform.cpp.
+bool
+dest_to_erect(vec2 p, float d, out vec2 e)
+{
+  e = p;
+  const int proj = params.proj.y;
+
+  if(proj == PANO_EQUIRECTANGULAR) return true;
+
+  if(proj == PANO_RECTILINEAR)
+  {
+    e = vec2(d * atan2_safe(p.x, d),
+             d * atan2_safe(p.y, sqrt(d*d + p.x*p.x)));
+    return true;
+  }
+
+  if(proj == PANO_CYLINDRICAL)
+  {
+    e = vec2(p.x, d * atan(p.y / d));
+    return true;
+  }
+
+  if(proj == PANO_FISHEYE_CIRCULAR || proj == PANO_FISHEYE_FULLFRAME)
+  { // erect_sphere_tp
+    const float r = length(p);
+    const float theta = r / d;
+    const float s = (theta == 0.0) ? 1.0/d : sin(theta)/r;
+    const float v1 = s * p.x;
+    const float v0 = cos(theta);
+    e = vec2(d * atan2_safe(v1, v0),
+             d * atan(s * p.y / sqrt(max(v0*v0 + v1*v1, 1e-20))));
+    return true;
+  }
+
+  if(proj == PANO_STEREOGRAPHIC)
+  {
+    const float r = length(p);
+    if(r < 1e-12) { e = vec2(0.0); return true; }
+    const float rr = r / d;
+    const float c = 2.0 * atan(0.5 * rr);
+    e = vec2(
+        d * atan2_safe(p.x/d * sin(c), rr * cos(c)),
+        d * asin(clamp(p.y/d * sin(c) / rr, -1.0, 1.0)));
+    return true;
+  }
+
+  if(proj == PANO_MERCATOR)
+  {
+    e = vec2(p.x, d * atan(sinh(p.y / d)));
+    return true;
+  }
+
+  if(proj == PANO_TRANSVERSE_MERCATOR)
+  {
+    const float x = p.x / d;
+    const float y = p.y / d;
+    e = vec2(d * atan(sinh(x) / cos(y)),
+             d * asin(clamp(sin(y) / cosh(x), -1.0, 1.0)));
+    return true;
+  }
+
+  if(proj == PANO_SINUSOIDAL)
+  {
+    e = vec2(p.x / max(cos(p.y / d), 1e-6), p.y);
+    return true;
+  }
+
+  return false;
+}
+
+// equirect -> sphere_tp (azimuthal equidistant) coordinates, in units of d.
+bool
+erect_to_sphere_tp(vec2 e, float d, out vec2 p)
+{
+  float phi   = e.x / d;
+  float theta = -e.y / d + 0.5 * M_PI;
+  if(theta < 0.0)       { theta = -theta;                 phi += M_PI; }
+  if(theta > M_PI)      { theta = M_PI - (theta - M_PI);  phi += M_PI; }
+
+  const float s  = sin(theta);
+  const float v0 = s * sin(phi);
+  const float v1 = cos(theta);
+  const float r  = sqrt(v1*v1 + v0*v0);
+  if(r < 1e-12) { p = vec2(0.0); return true; }
+  const float th = d * atan2_safe(r, s * cos(phi));
+  p = th * vec2(v0, v1) / r;
+  return true;
+}
+
+// rotate the sphere vector by the pitch/roll matrix, back to sphere_tp.
+void
+persp_sphere(vec2 p, float d, out vec2 q)
+{
+  const float r = length(p);
+  const float theta = r / d;
+  const float s = (r == 0.0) ? 0.0 : sin(theta) / r;
+  const vec3 v = vec3(s * p.x, s * p.y, cos(theta));
+  const vec3 w = vec3(dot(params.R0.xyz, v),
+                      dot(params.R1.xyz, v),
+                      dot(params.R2.xyz, v));
+  const float r2 = length(w.xy);
+  const float th = (r2 == 0.0) ? 0.0 : d * atan2_safe(r2, w.z) / r2;
+  q = th * w.xy;
+}
+
+// sphere_tp -> source image coordinates, in units of d.
+bool
+sphere_tp_to_src(vec2 p, float d, out vec2 q)
+{
+  q = p;
+  const int proj = params.proj.x;
+
+  if(proj == PANO_RECTILINEAR)
+  { // rect_sphere_tp
+    const float r = length(p);
+    const float theta = r / d;
+    if(theta >= 0.5 * M_PI) return false;
+    const float rho = (theta == 0.0) ? 1.0 : tan(theta) / theta;
+    q = rho * p;
+    return true;
+  }
+
+  if(proj == PANO_CYLINDRICAL)
+  { // pano_sphere_tp
+    const float r = length(p);
+    const float theta = r / d;
+    const float s = (theta == 0.0) ? 1.0/d : sin(theta) / r;
+    const float v1 = s * p.x;
+    const float v0 = cos(theta);
+    q = vec2(d * atan2_safe(v1, v0),
+             d * s * p.y / sqrt(max(v0*v0 + v1*v1, 1e-20)));
+    return true;
+  }
+
+  if(proj == PANO_EQUIRECTANGULAR)
+  { // erect_sphere_tp
+    const float r = length(p);
+    const float theta = r / d;
+    const float s = (theta == 0.0) ? 1.0/d : sin(theta) / r;
+    const float v1 = s * p.x;
+    const float v0 = cos(theta);
+    q = vec2(d * atan2_safe(v1, v0),
+             d * atan(s * p.y / sqrt(max(v0*v0 + v1*v1, 1e-20))));
+    return true;
+  }
+
+  // circular and full-frame fisheye are already in sphere_tp coordinates.
+  return true;
+}
+
+void
+main()
+{
+  const ivec2 ipos = ivec2(gl_GlobalInvocationID);
+  const ivec2 osz  = imageSize(img_out);
+  if(any(greaterThanEqual(ipos, osz))) return;
+
+  const vec2  tsz = vec2(textureSize(img_in, 0));
+  const float W   = float(osz.x);
+  const float H   = float(osz.y);
+
+  const float hfov_d = radians(max(params.misc.y, 0.001));
+  const float hfov_s = radians(max(params.misc.x, 0.001));
+  const float d  = (params.proj.y == PANO_RECTILINEAR)
+                 ? W / (2.0 * tan(0.5 * hfov_d)) : W / hfov_d;
+  const float ds = (params.proj.x == PANO_RECTILINEAR)
+                 ? tsz.x / (2.0 * tan(0.5 * hfov_s)) : tsz.x / hfov_s;
+
+  const vec2 p = vec2(ipos) + 0.5 - 0.5 * vec2(W, H);
+
+  vec3  rgb = vec3(0.0);
+  float alpha = 0.0;
+
+  vec2 e, s, q;
+  bool ok = dest_to_erect(p, d, e);
+
+  if(ok)
+  {
+    // rotate_erect: yaw shift in equirect pixels, wrapped to one circumference
+    const float wrap = d * M_PI;
+    e.x += -radians(params.misc.w) * d;
+    e.x = mod(e.x + wrap, 2.0 * wrap) - wrap;
+
+    ok = erect_to_sphere_tp(e, d, s);
+    if(ok)
+    {
+      persp_sphere(s, d, q);
+      ok = sphere_tp_to_src(q, d, q);
+      if(ok)
+      {
+        q *= ds / d;
+
+        // radial distortion, normalized to half the smaller source dimension
+        const float rn = length(q) / (0.5 * min(tsz.x, tsz.y));
+        const float r2 = rn * rn;
+        const float sc =
+            1.0 - (params.abc.x + params.abc.y + params.abc.z)
+          + params.abc.z * rn
+          + params.abc.y * r2
+          + params.abc.x * r2 * rn;
+        q *= sc;
+
+        // hugin composes the base radial map with a second per-channel map
+        // for tca. identity coefficients are 0,0,0,1.
+        const float rt = length(q) / (0.5 * min(tsz.x, tsz.y));
+        const float pr =
+            params.tca_r.w + params.tca_r.z * rt
+          + params.tca_r.y * rt * rt + params.tca_r.x * rt * rt * rt;
+        const float pb =
+            params.tca_b.w + params.tca_b.z * rt
+          + params.tca_b.y * rt * rt + params.tca_b.x * rt * rt * rt;
+        vec2 qr = q * pr;
+        vec2 qb = q * pb;
+
+        // lens centre shift, given in full-resolution source pixels
+        const vec2 sh = vec2(params.shift.x * tsz.x / max(params.dims.x, 1.0),
+                             params.shift.y * tsz.y / max(params.dims.y, 1.0));
+        q += sh; qr += sh; qb += sh;
+
+        const vec2 uv = q / tsz + 0.5;
+        if(all(greaterThanEqual(uv, vec2(0.0))) &&
+           all(lessThanEqual(uv, vec2(1.0))))
+        {
+          if(pr == 1.0 && pb == 1.0)
+            rgb = sample_catmull_rom(img_in, uv).rgb;
+          else
+            rgb = vec3(
+                sample_catmull_rom(img_in, qr / tsz + 0.5).r,
+                sample_catmull_rom(img_in, uv).g,
+                sample_catmull_rom(img_in, qb / tsz + 0.5).b);
+          const vec2 dpx = min(uv, 1.0 - uv) * tsz;
+          const float edge = min(dpx.x, dpx.y);
+          alpha = clamp(edge / max(params.misc.z, 1e-3), 0.0, 1.0);
+        }
+      }
+    }
+  }
+
+  imageStore(img_out, ipos, vec4(rgb, alpha));
+}

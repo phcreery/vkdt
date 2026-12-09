@@ -120,7 +120,9 @@ also see the [list of presets shipped with vkdt](../../../doc/howto/presets/pres
 * [hdrmerge: merge images to form hdr radiance map](./hdrmerge/readme.md)
 * [kpn-t: kernel prediction neural network for denoising, training](./kpn-t/readme.md)
 * [mv2rot: estimate rotation + translation from motion vectors](./mv2rot/readme.md)
+* [pano: warp an image into a panorama projection](./pano/readme.md)
 * [resize: add ability to resize buffers](./resize/readme.md)
+* [seam: normalised alpha compositing for panorama layers](./seam/readme.md)
 
 **3d/rendering**
 

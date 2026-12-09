@@ -1,0 +1,14 @@
+srcproj:combo:rectilinear:cylindrical:circular fisheye:full frame fisheye:equirectangular:stereographic:mercator:transverse mercator:sinusoidal
+destproj:combo:rectilinear:cylindrical:circular fisheye:full frame fisheye:equirectangular:stereographic:mercator:transverse mercator:sinusoidal
+hfov:slider:5:360
+desthfov:slider:5:360
+yaw:slider:-180:180
+pitch:slider:-90:90
+roll:slider:-180:180
+abc:slider:-0.5:0.5
+tca red:slider:-0.5:0.5
+tca blue:slider:-0.5:0.5
+shift:slider:-2000:2000
+feather:slider:0:512
+width:slider:0:32768
+height:slider:0:32768

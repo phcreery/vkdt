@@ -1,0 +1,20 @@
+# reproject the current image into an equirectangular panorama.
+# this inserts one pano module between crop and colour, assuming the default
+# processing graph. set `hfov` to the horizontal field of view of the source
+# and `srcproj` to its projection (0 rectilinear, 2/3 fisheye, 4 equirect).
+# `yaw`/`pitch`/`roll` orient the image in the panorama.
+# for a distortion correction before the projection, insert the lens module in
+# front of pano (ptlens model) and set its abc coefficients.
+# to stitch several images, one pano instance per image is needed and the
+# outputs have to be chained through seam instances; a preset cannot add the
+# other input files by itself (see doc/pano.md).
+module:pano:01
+connect:crop:01:output:pano:01:input
+connect:pano:01:output:colour:01:input
+param:pano:01:srcproj:0
+param:pano:01:hfov:50
+param:pano:01:destproj:4
+param:pano:01:desthfov:360
+param:pano:01:width:4096
+param:pano:01:height:2048
+param:pano:01:feather:64

@@ -2,3 +2,6 @@ center:slider:-1:1
 coef0:slider:-10:10
 coef1:slider:-10:10
 angle:slider:0:360
+model:combo:separable:radial polynomial
+correct:combo:apply vignette:correct vignette
+radial:slider:-1:1

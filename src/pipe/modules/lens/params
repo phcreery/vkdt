@@ -4,3 +4,8 @@ squish0:float:1:0.0
 squish1:float:1:0.0
 ca red:float:1:1.0
 ca blue:float:1:1.0
+model:int:1:0
+abc:float:3:0:0:0
+shift:float:2:0:0
+tca red:float:4:0:0:0:1
+tca blue:float:4:0:0:0:1

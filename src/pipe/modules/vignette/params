@@ -2,3 +2,6 @@ center:float:2:0:0
 coef0:float:2:1.0:0.0
 coef1:float:2:1.0:0.0
 angle:float:1:0.0
+model:int:1:0
+correct:int:1:0
+radial:float:4:1:0:0:0

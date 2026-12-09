@@ -1,0 +1,3 @@
+back:read:*:*
+input:read:*:*
+output:write:&input:f16

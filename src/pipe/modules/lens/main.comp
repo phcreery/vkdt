@@ -6,53 +6,104 @@
 
 layout(local_size_x = DT_LOCAL_SIZE_X, local_size_y = DT_LOCAL_SIZE_Y, local_size_z = 1) in;
 
+// parameters are packed as plain scalars in declaration order (see `params`).
 layout(std140, set = 0, binding = 1) uniform params_t
 {
-  vec2 c;  // center
-  vec2 f;  // scale
-  vec2 r;  // constants defining two spheres
-  vec2 ca; // chromatic aberration coefficients
+  vec2  center;    // double sphere: shift of the projection centre
+  vec2  scale;     // double sphere: focal scale
+  float squish0;   // double sphere: sphere radii
+  float squish1;
+  float ca_red;    // double sphere: fake chromatic aberration
+  float ca_blue;
+  int   model;     // 0 double sphere, 1 ptlens (a,b,c) + tca
+  float a, b, c;   // ptlens radial coefficients
+  float sx, sy;    // ptlens distortion centre shift, full-resolution pixels
+  float ra, rb, rc, rd; // red tca polynomial a,b,c,d
+  float ba, bb, bc, bd; // blue tca polynomial a,b,c,d
 } params;
-
 
 layout(set = 1, binding = 0) uniform sampler2D img_in;
 layout(set = 1, binding = 1) uniform writeonly image2D img_out;
 
-// lens correction after https://arxiv.org/pdf/1807.08957.pdf
-// The Double Sphere Camera Model Vladyslav Usenko, Nikolaus Demmel and Daniel Cremers
+// ptlens polynomial: d + c*r + b*r^2 + a*r^3
+float
+ptlens(float a, float b, float c, float d, float r)
+{
+  return d + c*r + b*r*r + a*r*r*r;
+}
+
 void
 main()
 {
   ivec2 ipos = ivec2(gl_GlobalInvocationID);
   if(any(greaterThanEqual(ipos, imageSize(img_out)))) return;
 
-  vec2 aspect = vec2(imageSize(img_out).x/float(imageSize(img_out).y), 1.0);
-  vec2 p = ((ipos+0.5)/vec2(imageSize(img_out)) - 0.5) * aspect;
+  vec2 sz = vec2(imageSize(img_out));
 
-  // project world space xyz to lens:
-  // vec2 pp = params.f * p / (params.r.x * d.y + (1.0-params.r.x)*(params.r.y*d.x + z)) + params.c;
+  if(params.model == 0)
+  {
+    // lens correction after https://arxiv.org/pdf/1807.08957.pdf
+    // The Double Sphere Camera Model Vladyslav Usenko, Nikolaus Demmel and Daniel Cremers
+    vec2 aspect = vec2(sz.x/sz.y, 1.0);
+    vec2 p = ((vec2(ipos)+0.5)/sz - 0.5) * aspect;
 
-  // unproject to world space xyz:
-  // vec2 m = (p - params.c)/params.f;
-  vec2 m = p/params.f;
-  float r2 = dot(m, m);
-  float mz = (1.0 - params.r.x*params.r.x * r2) / (params.r.x * sqrt(1.0-(2.0*params.r.x-1.0)*r2) + 1.0 - params.r.x);
-  vec3 xyz = (mz*params.r.y + sqrt(mz*mz + (1.0-params.r.y*params.r.y))) / (mz*mz + r2) * vec3(m, mz) - vec3(0, 0, params.r.y);
+    // unproject to world space xyz:
+    vec2 m = p/params.scale;
+    float r2 = dot(m, m);
+    float mz = (1.0 - params.squish0*params.squish0 * r2) /
+      (params.squish0 * sqrt(1.0-(2.0*params.squish0-1.0)*r2) + 1.0 - params.squish0);
+    vec3 xyz = (mz*params.squish1 + sqrt(mz*mz + (1.0-params.squish1*params.squish1))) /
+      (mz*mz + r2) * vec3(m, mz) - vec3(0, 0, params.squish1);
 
-  // backproject to pinhole:
-  // vec2 pp = (xyz.xy / xyz.z) / aspect + 0.5;
-  vec2 pp = (xyz.xy / xyz.z) / aspect + 0.5 + params.c; // i don't think this is what the paper intended but it looks great (makes me dizzy)
+    // backproject to pinhole:
+    vec2 pp = (xyz.xy / xyz.z) / aspect + 0.5 + params.center;
 
-  // TODO: use textureGrad with analytic derivatives of our lens mapping!
+    // TODO: use textureGrad with analytic derivatives of our lens mapping!
+    vec3 rgb;
+    if(vec2(params.ca_red, params.ca_blue) == vec2(1.0))
+      rgb = sample_catmull_rom(img_in, pp).rgb;
+    else
+      rgb = vec3(
+          sample_catmull_rom(img_in, (pp-0.5)*params.ca_red+0.5).r,
+          sample_catmull_rom(img_in, pp).g,
+          sample_catmull_rom(img_in, (pp-0.5)*params.ca_blue+0.5).b);
+
+    imageStore(img_out, ipos, vec4(rgb, 1));
+    return;
+  }
+
+  // ptlens: output pixel is the corrected (ideal) coordinate, sample the raw
+  // image at the corresponding distorted coordinate.
+  vec2 q = (vec2(ipos) + 0.5) - 0.5 * sz;
+  const float rn = 0.5 * min(sz.x, sz.y);
+  const float r = length(q) / rn;
+  const float base = 1.0 - (params.a + params.b + params.c);
+
+  vec2 qg = q * ptlens(params.a, params.b, params.c, base, r);
+
+  // hugin composes the base radial map with a second per-channel map for tca.
+  const float rg = length(qg) / rn;
+  const float pr = ptlens(params.ra, params.rb, params.rc, params.rd, rg);
+  const float pb = ptlens(params.ba, params.bb, params.bc, params.bd, rg);
+
+  vec2 qr = qg * pr;
+  vec2 qb = qg * pb;
+  qg += vec2(params.sx, params.sy);
+  qr += vec2(params.sx, params.sy);
+  qb += vec2(params.sx, params.sy);
+
+  vec2 uvg = qg / sz + 0.5;
   vec3 rgb;
-  if(params.ca == vec2(1.0))
-    rgb = sample_catmull_rom(img_in, pp).rgb;
+  if(pr == 1.0 && pb == 1.0)
+  {
+    rgb = sample_catmull_rom(img_in, uvg).rgb;
+  }
   else
+  {
     rgb = vec3(
-        sample_catmull_rom(img_in, (pp-0.5)*params.ca.x+0.5).r,
-        sample_catmull_rom(img_in, pp).g,
-        sample_catmull_rom(img_in, (pp-0.5)*params.ca.y+0.5).b);
-
+        sample_catmull_rom(img_in, qr / sz + 0.5).r,
+        sample_catmull_rom(img_in, uvg).g,
+        sample_catmull_rom(img_in, qb / sz + 0.5).b);
+  }
   imageStore(img_out, ipos, vec4(rgb, 1));
 }
-

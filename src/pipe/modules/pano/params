@@ -1,0 +1,14 @@
+srcproj:int:1:0
+destproj:int:1:4
+hfov:float:1:50
+desthfov:float:1:360
+yaw:float:1:0
+pitch:float:1:0
+roll:float:1:0
+abc:float:3:0:0:0
+tca red:float:4:0:0:0:1
+tca blue:float:4:0:0:0:1
+shift:float:2:0:0
+feather:float:1:64
+width:int:1:0
+height:int:1:0
